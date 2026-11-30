@@ -15,6 +15,42 @@ interface SessionEntry {
 
 const SESSION_IDLE_MS = 24 * 60 * 60 * 1000;
 const GC_INTERVAL_MS = 60 * 60 * 1000;
+const SSE_PRIMER = new TextEncoder().encode(": connected\n\n");
+
+/**
+ * Flush an initial SSE comment frame immediately on the standalone GET stream.
+ *
+ * `@modelcontextprotocol/sdk`'s `WebStandardStreamableHTTPServerTransport` opens the GET stream
+ * with no initial bytes and only writes `: keepalive\n\n` every 15s. Reverse proxies such as
+ * Cloudflare hold the HTTP 200 response headers until the origin flushes at least one byte of body,
+ * which stalls clients that wait for the GET response before finishing the handshake (such as
+ * Google Antigravity) for 15 seconds or causes them to time out.
+ */
+function primeSseResponse(res: Response): Response {
+  const ct = res.headers.get("content-type") ?? "";
+  if (res.status !== 200 || !ct.includes("text/event-stream") || !res.body) return res;
+
+  const reader = res.body.getReader();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(SSE_PRIMER);
+    },
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+
+  return new Response(stream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
 
 function jsonRpcError(status: number, code: number, message: string): Response {
   return new Response(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }), {
@@ -111,7 +147,8 @@ export class SwitchboardHub {
     const entry = sessions.get(sessionId);
     if (!entry) return jsonRpcError(404, -32001, "Session not found — re-initialize");
     entry.lastSeen = Date.now();
-    return entry.transport.handleRequest(req);
+    const res = await entry.transport.handleRequest(req);
+    return req.method === "GET" ? primeSseResponse(res) : res;
   }
 
   /**

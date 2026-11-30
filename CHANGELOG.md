@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Instant SSE handshake behind reverse proxies (Google Antigravity 15s hang/timeout).** The
+  standalone `GET` SSE stream on `/mcp/*` now flushes an initial `: connected` SSE comment frame
+  immediately instead of waiting 15 seconds for the MCP SDK's first keepalive tick. Reverse proxies
+  like Cloudflare buffer `200 OK` headers until the first body byte arrives, which stalled clients
+  that wait on the `GET` response before sending `notifications/initialized` and `tools/list`.
+
 ### Changed
 
 - **OAuth pairing codes are now client-agnostic.** Each agent card now has an always-visible
