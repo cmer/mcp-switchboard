@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Agents can refresh a server's tool list themselves.** Every agent now has
+  `switchboard__refresh_server`, which re-reads one server's tools, prompts and resources and reports
+  the tools added, removed and updated, or why it failed. A stateless HTTP server can't announce new
+  tools, so they stayed hidden from every agent until a person or a manager agent restarted the
+  server. A refresh needs no approval because it keeps the connection and any running calls,
+  reconnecting only when the connection is already unusable. It covers just the servers switched on
+  for the agent, including shared ones. It doesn't relaunch a running local server, so new code there
+  still needs a restart.
+
 ## [2.6.0] — 2026-11-30
 
 ### Fixed
