@@ -30,6 +30,7 @@ import { agentReach, type AgentReach, type LiveTarget, type Reachable } from "./
 import { userScope } from "./userScope.js";
 import { nsName, nsResourceUri, parseNsName, parseNsResourceUri } from "./namespace.js";
 import type { RequestLogger } from "./requestLogger.js";
+import type { RefreshFailure } from "./upstreamConnection.js";
 import { paginate, searchTools, suggest, type SearchableTool } from "./toolSearch.js";
 
 /**
@@ -49,6 +50,7 @@ export const META_TOOL_ASSIGN_SERVER = "switchboard__assign_server";
 export const META_TOOL_LIST_AGENTS = "switchboard__list_agents";
 export const META_TOOL_SERVER_STATUS = "switchboard__server_status";
 export const META_TOOL_RESTART_SERVER = "switchboard__restart_server";
+export const META_TOOL_REFRESH_SERVER = "switchboard__refresh_server";
 export const META_TOOL_REQUEST_SERVER = "switchboard__request_server";
 export const META_TOOL_REQUEST_STATUS = "switchboard__request_status";
 export const META_TOOL_SEARCH_TOOLS = "switchboard__search_tools";
@@ -113,7 +115,7 @@ const MANAGEMENT_TOOLS: Tool[] = [
   {
     name: META_TOOL_RESTART_SERVER,
     description:
-      "Restart one of your own servers and wait for it to come back: a local server relaunches its command (picking up new code), a remote one reconnects and re-fetches its tools, prompts and resources. Returns the new state and which tools were added or removed. Every agent using the server drops its in-flight calls, and their tool lists update automatically. Servers shared with you can only be restarted by their owner.",
+      "Restart one of your own servers and wait for it to come back: a local server relaunches its command (picking up new code), a remote one reconnects and re-fetches its tools, prompts and resources. Returns the new state and which tools were added or removed. Every agent using the server drops its in-flight calls, and their tool lists update automatically. Servers shared with you can only be restarted by their owner. If you only need a server's current tool list, use switchboard__refresh_server, which drops nothing.",
     inputSchema: {
       type: "object",
       properties: { server_slug: { type: "string", description: "Server slug (the tool-name prefix)." } },
@@ -164,6 +166,21 @@ const LIST_SERVERS_TOOL: Tool = {
   description:
     "List the MCP servers behind this switchboard for this agent: slug (the tool-name prefix), what each server/account is for, connection status, and tool count. Call this when unsure which server's tools to use — e.g. which of several connected accounts of the same service.",
   inputSchema: { type: "object", properties: {} },
+};
+
+/**
+ * Every agent gets this, with no approval: it can't cut another agent's calls or start new code (see
+ * `UpstreamConnection.refresh`), and without it a server that can't send `list_changed` stays stale.
+ */
+const REFRESH_SERVER_TOOL: Tool = {
+  name: META_TOOL_REFRESH_SERVER,
+  description:
+    "Refresh one server's tools, prompts and resources when its list looks out of date, e.g. a tool you expect is missing after the server was updated. Runs at once and drops no running calls: it re-reads the lists, reconnecting only if the connection is down. A running local server isn't relaunched, so it keeps its current code. Returns the tools added, removed and updated, or why it failed.",
+  inputSchema: {
+    type: "object",
+    properties: { server_slug: { type: "string", description: "Server slug (the tool-name prefix)." } },
+    required: ["server_slug"],
+  },
 };
 
 /**
@@ -502,6 +519,57 @@ async function restartServerTool(deps: AgentServerDeps, agent: AgentRow, args: R
   });
 }
 
+async function refreshServerTool(reach: AgentReach, args: Record<string, unknown>) {
+  const slug = requireString(args, "server_slug");
+  const server = reach.list().find((s) => s.name === slug);
+  if (!server) return unknownServer(reach, slug);
+  if (!server.enabled) return errorContent(`"${slug}" is disabled — a person has to enable it in the switchboard web UI.`);
+  const conn = reach.resolve(slug)?.conn;
+  if (!conn) return errorContent(`"${slug}" is not running on the switchboard.`);
+
+  const result = await conn.refresh();
+  const { failure } = result;
+  const own = server.sharedBy === undefined;
+  const names = (tools: string[]) => tools.map((n) => nsName(slug, n));
+  const unchanged = result.toolsAdded.length + result.toolsRemoved.length + result.toolsUpdated.length === 0;
+  const content = jsonContent({
+    slug,
+    state: conn.state,
+    ...(failure ? { error: refreshError(failure, server) } : { reconnected: result.reconnected }),
+    toolCount: conn.toolsCache.length,
+    // Mid-backoff the lists are empty, not changed.
+    ...(conn.state === "connected"
+      ? {
+          toolsAdded: names(result.toolsAdded),
+          toolsRemoved: names(result.toolsRemoved),
+          toolsUpdated: names(result.toolsUpdated),
+        }
+      : {}),
+    ...(!failure && unchanged && own && server.type === "stdio" && !result.reconnected
+      ? { note: "This local server is still running the code it started with. New code needs a restart, by a manager agent or in the switchboard web UI." }
+      : {}),
+  });
+  return failure ? { ...content, isError: true } : content;
+}
+
+/** Why a refresh failed. A share's own error can carry its owner's URLs, paths and tokens, so it stays out. */
+function refreshError(failure: RefreshFailure, server: Reachable): string {
+  const detail =
+    server.sharedBy !== undefined
+      ? `; ${server.sharedBy}, who shares this server, can see the details`
+      : failure.detail
+        ? `: ${failure.detail}`
+        : "";
+  switch (failure.kind) {
+    case "needs_auth":
+      return `The server has to be authorized again in the switchboard web UI${detail}`;
+    case "cooldown":
+      return `The server's connection is down and was tried moments ago; try again shortly${detail}`;
+    default:
+      return `The refresh failed${detail}`;
+  }
+}
+
 /**
  * Prefix a tool/prompt description with the server's note so the model can
  * disambiguate same-named tools from different accounts (kept terse on purpose).
@@ -521,6 +589,8 @@ function rosterLine(s: Reachable): string {
   return `- ${s.name}__* — ${s.serverName}${from}${s.description ? `: ${s.description}` : ""}`;
 }
 
+const REFRESH_HINT = `If a server was updated and its tools look missing or out of date, ${META_TOOL_REFRESH_SERVER} re-reads them.`;
+
 function buildInstructions(deps: AgentServerDeps, agent: AgentRow): string {
   const rows = reachOf(deps, agent)
     .list()
@@ -536,12 +606,12 @@ function buildInstructions(deps: AgentServerDeps, agent: AgentRow): string {
           `1. ${META_TOOL_SEARCH_TOOLS} { query: "<intent + key nouns>" } — ranked matches.`,
           `2. ${META_TOOL_DESCRIBE_TOOLS} { names: [...] } — input/output shapes as TypeScript.`,
           `3. ${META_TOOL_CALL_TOOL} { name, arguments } — invoke the tool.`,
-          `Search again with the \`server\` filter or a different phrasing if the first query misses. Call ${META_TOOL_LIST_SERVERS} for the roster and live status.`,
+          `Search again with the \`server\` filter or a different phrasing if the first query misses. Call ${META_TOOL_LIST_SERVERS} for the roster and live status. ${REFRESH_HINT}`,
         ]
       : [
           "MCP Switchboard: aggregates multiple MCP servers. Tool and prompt names are prefixed with the upstream server slug as <server>__<name>; resource URIs as sb://<server>/….",
           "When several servers expose similar tools (e.g. multiple accounts of the same service), pick by prefix using the roster below.",
-          `Call ${META_TOOL_LIST_SERVERS} for live status and details.`,
+          `Call ${META_TOOL_LIST_SERVERS} for live status and details. ${REFRESH_HINT}`,
         ];
   if (requestsEnabled(deps, agent.userId)) {
     lines.push(
@@ -602,6 +672,23 @@ function truncate(text: string | undefined, max: number): string | undefined {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
+/** Valid slugs come from this agent's own roster: an unknown slug never reveals another agent's servers. */
+function unknownServer(reach: AgentReach, slug: string) {
+  const valid = enabledNames(reach);
+  return errorContent(
+    valid.length === 0
+      ? `Unknown server "${slug}" — no servers are enabled for this agent.`
+      : `Unknown server "${slug}" — this agent's servers are: ${valid.join(", ")}.`,
+  );
+}
+
+function enabledNames(reach: AgentReach): string[] {
+  return reach
+    .list()
+    .filter((s) => s.enabled)
+    .map((s) => s.name);
+}
+
 function searchToolsTool(reach: AgentReach, args: Record<string, unknown>) {
   const space = searchSpace(reach);
   const query = typeof args.query === "string" ? args.query.trim() : "";
@@ -615,20 +702,7 @@ function searchToolsTool(reach: AgentReach, args: Record<string, unknown>) {
     return errorContent('Provide a query (e.g. "send email"), or a server slug to enumerate one server\'s tools.');
   }
 
-  if (server !== undefined) {
-    // Valid slugs come from this agent's own roster: an unknown slug never reveals another agent's servers.
-    const valid = reach
-      .list()
-      .filter((s) => s.enabled)
-      .map((s) => s.name);
-    if (!valid.includes(server)) {
-      return errorContent(
-        valid.length === 0
-          ? `Unknown server "${server}" — no servers are enabled for this agent.`
-          : `Unknown server "${server}" — this agent's servers are: ${valid.join(", ")}.`,
-      );
-    }
-  }
+  if (server !== undefined && !enabledNames(reach).includes(server)) return unknownServer(reach, server);
 
   // Empty query + a server is the "show me what this one can do" case; scores are meaningless there.
   const matches =
@@ -802,7 +876,7 @@ export function buildAgentServer(agent: AgentRow, deps: AgentServerDeps): Server
         }
       }
     }
-    tools.push(LIST_SERVERS_TOOL);
+    tools.push(LIST_SERVERS_TOOL, REFRESH_SERVER_TOOL);
     if (requestsEnabled(deps, agent.userId)) tools.push(...REQUEST_TOOLS);
     if (agentRole(deps, agent) === "manager") tools.push(...MANAGEMENT_TOOLS);
     return { tools };
@@ -856,6 +930,9 @@ export function buildAgentServer(agent: AgentRow, deps: AgentServerDeps): Server
         default:
           return serverStatusTool(deps, agent, args);
       }
+    }
+    if (req.params.name === META_TOOL_REFRESH_SERVER) {
+      return refreshServerTool(reachOf(deps, agent), req.params.arguments ?? {});
     }
     if (req.params.name === META_TOOL_LIST_SERVERS) {
       const catalog = reachOf(deps, agent)

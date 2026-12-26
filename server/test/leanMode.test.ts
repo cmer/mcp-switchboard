@@ -14,6 +14,7 @@ import {
   META_TOOL_CALL_TOOL,
   META_TOOL_DESCRIBE_TOOLS,
   META_TOOL_LIST_SERVERS,
+  META_TOOL_REFRESH_SERVER,
   META_TOOL_REQUEST_SERVER,
   META_TOOL_REQUEST_STATUS,
   META_TOOL_SEARCH_TOOLS,
@@ -224,13 +225,14 @@ afterEach(() => {
 });
 
 describe("lean tools/list", () => {
-  it("is the three meta-tools, the roster tool and the request tools — never upstream tools", async () => {
+  it("is the three meta-tools, the roster and refresh tools and the request tools — never upstream tools", async () => {
     const client = await connect("lean");
     expect(await toolNames(client)).toEqual([
       META_TOOL_SEARCH_TOOLS,
       META_TOOL_DESCRIBE_TOOLS,
       META_TOOL_CALL_TOOL,
       META_TOOL_LIST_SERVERS,
+      META_TOOL_REFRESH_SERVER,
       META_TOOL_REQUEST_SERVER,
       META_TOOL_REQUEST_STATUS,
     ]);
@@ -244,6 +246,7 @@ describe("lean tools/list", () => {
       META_TOOL_DESCRIBE_TOOLS,
       META_TOOL_CALL_TOOL,
       META_TOOL_LIST_SERVERS,
+      META_TOOL_REFRESH_SERVER,
     ]);
   });
 
@@ -261,7 +264,7 @@ describe("lean tools/list", () => {
 });
 
 describe("full mode", () => {
-  it("is untouched: namespaced upstream tools, then the roster tool, then the request tools", async () => {
+  it("is untouched: namespaced upstream tools, then the roster and refresh tools, then the request tools", async () => {
     const client = await connect("fully");
     const tools = (await client.listTools()).tools;
 
@@ -272,6 +275,7 @@ describe("full mode", () => {
     expect(tools.slice(0, expectedUpstream.length)).toEqual(expectedUpstream);
     expect(tools.slice(expectedUpstream.length).map((t) => t.name)).toEqual([
       META_TOOL_LIST_SERVERS,
+      META_TOOL_REFRESH_SERVER,
       META_TOOL_REQUEST_SERVER,
       META_TOOL_REQUEST_STATUS,
     ]);
@@ -551,7 +555,7 @@ describe("lean instructions", () => {
     const client = await connect("lean");
     const instructions = client.getInstructions()!;
 
-    for (const name of [META_TOOL_SEARCH_TOOLS, META_TOOL_DESCRIBE_TOOLS, META_TOOL_CALL_TOOL, META_TOOL_LIST_SERVERS]) {
+    for (const name of [META_TOOL_SEARCH_TOOLS, META_TOOL_DESCRIBE_TOOLS, META_TOOL_CALL_TOOL, META_TOOL_LIST_SERVERS, META_TOOL_REFRESH_SERVER]) {
       expect(instructions).toContain(name);
     }
     const preamble = instructions.slice(0, instructions.indexOf("Servers:"));

@@ -12,6 +12,9 @@ meta-tools, and discovers what it needs on demand:
    output shapes as compact TypeScript.
 3. `switchboard__call_tool { name, arguments }`: invoke the tool.
 
+If a server was updated and search doesn't find its new tools, `switchboard__refresh_server
+{ server_slug: "gmail" }` re-reads that server's list. It is available in full mode too.
+
 New agents start in lean mode; agents created before lean became the default keep full mode until
 you switch them. Pick Full for an agent that needs every schema up front. The per-agent switch
 matrix still controls what is visible and callable either way, including servers other users have

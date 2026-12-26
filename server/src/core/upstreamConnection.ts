@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { SSEClientTransport, SseError } from "@modelcontextprotocol/sdk/client/sse.js";
 import { auth, UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -59,10 +59,35 @@ const CALL_TIMEOUT_MS = 120_000;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_CAP_MS = 60_000;
 const HEALTHY_RESET_MS = 30_000;
+/** How long a refresh waits for the server's lists, and again for a reconnect if it needs one. */
+const REFRESH_TIMEOUT_MS = 15_000;
+/** Least time between a connection attempt and one asked for by an agent's refresh. */
+const REFRESH_RECONNECT_COOLDOWN_MS = 10_000;
 
 interface RequestOpts {
   onprogress?: (progress: { progress: number; total?: number; message?: string }) => void;
   signal?: AbortSignal;
+}
+
+export interface RefreshFailure {
+  /**
+   * `needs_auth`: a person has to authorize the server again. `cooldown`: it's down and was tried
+   * moments ago. `failed`: the lists couldn't be read, or the reconnect didn't work.
+   */
+  kind: "needs_auth" | "cooldown" | "failed";
+  /** The underlying error. Can carry the server's URL, paths or tokens: for its owner's agents only. */
+  detail: string | null;
+}
+
+/** Outcome of `UpstreamConnection.refresh()`; tools are bare names, compared with the lists before it. */
+export interface RefreshResult {
+  /** A new connection was needed, because the old one was down or its session was gone. */
+  reconnected: boolean;
+  toolsAdded: string[];
+  toolsRemoved: string[];
+  /** Same name, different definition. */
+  toolsUpdated: string[];
+  failure?: RefreshFailure;
 }
 
 export class UpstreamConnection {
@@ -81,6 +106,8 @@ export class UpstreamConnection {
   private healthyTimer: NodeJS.Timeout | null = null;
   private stopped = false;
   private connecting = false;
+  private lastConnectAt = 0;
+  private refreshing: Promise<RefreshResult> | null = null;
 
   constructor(
     public row: ServerRow,
@@ -209,6 +236,7 @@ export class UpstreamConnection {
   private async connect(): Promise<void> {
     if (this.stopped || this.connecting) return;
     this.connecting = true;
+    this.lastConnectAt = Date.now();
     this.setState("connecting");
     try {
       const { client, transport } = await this.open();
@@ -278,10 +306,125 @@ export class UpstreamConnection {
     });
   }
 
-  private async refreshCaches(): Promise<void> {
-    await this.refreshTools();
-    await this.refreshPrompts();
-    await this.refreshResources();
+  private async refreshCaches(signal?: AbortSignal): Promise<void> {
+    await this.refreshTools(signal);
+    await this.refreshPrompts(signal);
+    await this.refreshResources(signal);
+  }
+
+  /**
+   * Bring the cached lists up to date on an agent's request, without disturbing other agents: a
+   * working connection is kept (so running calls survive and a local command isn't relaunched), and
+   * only one that is already unusable is replaced. Concurrent requests share one refresh.
+   */
+  refresh(): Promise<RefreshResult> {
+    this.refreshing ??= this.doRefresh().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async doRefresh(): Promise<RefreshResult> {
+    const before = this.toolsCache;
+    let reconnected = false;
+    let failure: RefreshFailure | undefined;
+
+    if (this.state === "connected") {
+      try {
+        await this.relist();
+      } catch (err) {
+        if (this.isSessionLost(err)) {
+          failure = await this.reconnectForRefresh();
+          reconnected = failure === undefined;
+        } else {
+          const detail = err instanceof Error ? err.message : String(err);
+          failure = { kind: this.needsAuth() ? "needs_auth" : "failed", detail };
+        }
+      }
+    } else {
+      failure = await this.reconnectForRefresh();
+      reconnected = failure === undefined;
+    }
+
+    const old = new Map(before.map((t) => [t.name, JSON.stringify(t)]));
+    const now = new Map(this.toolsCache.map((t) => [t.name, JSON.stringify(t)]));
+    return {
+      reconnected,
+      toolsAdded: [...now.keys()].filter((n) => !old.has(n)),
+      toolsRemoved: [...old.keys()].filter((n) => !now.has(n)),
+      toolsUpdated: [...now.keys()].filter((n) => old.has(n) && old.get(n) !== now.get(n)),
+      ...(failure ? { failure } : {}),
+    };
+  }
+
+  /** Read every list again over the live connection, telling agents only about lists that changed. */
+  private async relist(): Promise<void> {
+    const snapshot = (): Record<ChangedKind, string> => ({
+      tools: JSON.stringify(this.toolsCache),
+      prompts: JSON.stringify(this.promptsCache),
+      resources: JSON.stringify(this.resourcesCache),
+    });
+    const before = snapshot();
+    let timedOut = false;
+    try {
+      await this.forward(async () => {
+        // Not AbortSignal.timeout(): firing after the lists arrived would send stray cancellations.
+        const abort = new AbortController();
+        const timer = setTimeout(() => {
+          timedOut = true;
+          abort.abort();
+        }, REFRESH_TIMEOUT_MS);
+        try {
+          await this.refreshCaches(abort.signal);
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+    } catch (err) {
+      throw timedOut ? new Error(`the server didn't list its tools within ${REFRESH_TIMEOUT_MS / 1000}s`) : err;
+    } finally {
+      // Also after a failure: the tool list may have been read before a later list failed.
+      const after = snapshot();
+      for (const kind of ["tools", "prompts", "resources"] as const) {
+        if (before[kind] !== after[kind]) this.events.onCachesChanged(this.serverId, kind);
+      }
+    }
+  }
+
+  /** Replace an unusable connection, or join the attempt already running. Undefined once connected. */
+  private async reconnectForRefresh(): Promise<RefreshFailure | undefined> {
+    if (this.needsAuth()) return { kind: "needs_auth", detail: this.lastError };
+    if (this.state !== "connecting") {
+      // However many agents ask, the server (or the local command) isn't started in a tight loop.
+      if (Date.now() - this.lastConnectAt < REFRESH_RECONNECT_COOLDOWN_MS) {
+        return { kind: "cooldown", detail: this.lastError };
+      }
+      if (this.state === "connected") {
+        await this.restart();
+      } else {
+        // Brings the pending retry forward; `attempts` stays, so the backoff keeps growing.
+        this.clearTimers();
+        void this.connect();
+      }
+    }
+    await this.waitUntilSettled(REFRESH_TIMEOUT_MS);
+    if (this.state === "connected") return undefined;
+    const detail = this.state === "connecting" ? `still connecting after ${REFRESH_TIMEOUT_MS / 1000}s` : this.lastError;
+    return { kind: this.needsAuth() ? "needs_auth" : "failed", detail };
+  }
+
+  private needsAuth(): boolean {
+    return this.state === "needs_auth";
+  }
+
+  /**
+   * A Streamable HTTP server that restarted no longer knows our session: every request fails until we
+   * initialize again. The spec's answer is 404; some servers send 400 naming the session.
+   */
+  private isSessionLost(err: unknown): boolean {
+    if (!(err instanceof StreamableHTTPError) || !(this.transport instanceof StreamableHTTPClientTransport)) return false;
+    if (this.transport.sessionId === undefined) return false;
+    return err.code === 404 || (err.code === 400 && /session/i.test(err.message));
   }
 
   /** Some servers advertise a capability but don't implement its list method. */
@@ -289,7 +432,7 @@ export class UpstreamConnection {
     return err instanceof McpError && err.code === ErrorCode.MethodNotFound;
   }
 
-  private async refreshTools(): Promise<void> {
+  private async refreshTools(signal?: AbortSignal): Promise<void> {
     const client = this.client;
     if (!client) return;
     const caps = client.getServerCapabilities();
@@ -304,6 +447,7 @@ export class UpstreamConnection {
         const page = await client.request(
           { method: "tools/list", params: cursor ? { cursor } : {} },
           ListToolsResultSchema,
+          { signal },
         );
         all.push(...page.tools);
         cursor = page.nextCursor;
@@ -314,7 +458,7 @@ export class UpstreamConnection {
     this.toolsCache = all;
   }
 
-  private async refreshPrompts(): Promise<void> {
+  private async refreshPrompts(signal?: AbortSignal): Promise<void> {
     const client = this.client;
     if (!client) return;
     const caps = client.getServerCapabilities();
@@ -329,6 +473,7 @@ export class UpstreamConnection {
         const page = await client.request(
           { method: "prompts/list", params: cursor ? { cursor } : {} },
           ListPromptsResultSchema,
+          { signal },
         );
         all.push(...page.prompts);
         cursor = page.nextCursor;
@@ -339,7 +484,7 @@ export class UpstreamConnection {
     this.promptsCache = all;
   }
 
-  private async refreshResources(): Promise<void> {
+  private async refreshResources(signal?: AbortSignal): Promise<void> {
     const client = this.client;
     if (!client) return;
     const caps = client.getServerCapabilities();
@@ -354,6 +499,7 @@ export class UpstreamConnection {
         const page = await client.request(
           { method: "resources/list", params: cursor ? { cursor } : {} },
           ListResourcesResultSchema,
+          { signal },
         );
         all.push(...page.resources);
         cursor = page.nextCursor;
